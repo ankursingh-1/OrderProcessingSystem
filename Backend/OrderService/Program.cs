@@ -2,6 +2,32 @@ using Microsoft.EntityFrameworkCore;
 using OrderService.Data;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddHttpClient("InventoryService", client =>
+{
+    client.BaseAddress = new Uri(
+        builder.Configuration["ServiceUrls:InventoryService"]!);
+});
+
+builder.Services.AddHttpClient("PaymentService", client =>
+{
+    client.BaseAddress = new Uri(
+        builder.Configuration["ServiceUrls:PaymentService"]!);
+});
+
+builder.Services.AddHttpClient("ShippingService", client =>
+{
+    client.BaseAddress = new Uri(
+        builder.Configuration["ServiceUrls:ShippingService"]!);
+});
+
+builder.Services.AddHttpClient("NotificationService", client =>
+{
+    client.BaseAddress = new Uri(
+        builder.Configuration["ServiceUrls:NotificationService"]!);
+});
+
+
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
