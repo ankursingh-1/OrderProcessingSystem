@@ -2,6 +2,8 @@
 using Microsoft.EntityFrameworkCore;
 using PaymentService.Data;
 using PaymentService.Models;
+using System.Net.Http.Json;
+using System.Text.Json;
 
 namespace PaymentService.Controllers;
 
@@ -10,12 +12,17 @@ namespace PaymentService.Controllers;
 public class PaymentController : ControllerBase
 {
     private readonly PaymentDbContext _context;
+    private readonly IHttpClientFactory _httpClientFactory;
 
-    public PaymentController(PaymentDbContext context)
+    public PaymentController(
+        PaymentDbContext context,
+        IHttpClientFactory httpClientFactory)
     {
         _context = context;
+        _httpClientFactory = httpClientFactory;
     }
 
+    // PROCESS PAYMENT
     [HttpPost("process")]
     public async Task<IActionResult> ProcessPayment(PaymentRequest request)
     {
@@ -27,13 +34,17 @@ public class PaymentController : ControllerBase
         }
 
         var existing = await _context.PaymentTransactions
-            .FirstOrDefaultAsync(x => x.IdempotencyKey == request.IdempotencyKey);
+            .FirstOrDefaultAsync(
+                x => x.IdempotencyKey == request.IdempotencyKey);
 
         if (existing != null)
         {
             if (existing.OrderId != request.OrderId ||
                 existing.Amount != request.Amount)
-                return Conflict("Idempotency key already used for another payment.");
+            {
+                return Conflict(
+                    "Idempotency key already used for another payment.");
+            }
 
             return Ok(existing);
         }
@@ -58,8 +69,8 @@ public class PaymentController : ControllerBase
         catch (DbUpdateException)
         {
             var duplicate = await _context.PaymentTransactions
-                .FirstOrDefaultAsync(x =>
-                    x.IdempotencyKey == request.IdempotencyKey);
+                .FirstOrDefaultAsync(
+                    x => x.IdempotencyKey == request.IdempotencyKey);
 
             if (duplicate != null)
                 return Ok(duplicate);
@@ -70,6 +81,7 @@ public class PaymentController : ControllerBase
         return Ok(payment);
     }
 
+    // GET PAYMENT
     [HttpGet("order/{orderId:guid}")]
     public async Task<IActionResult> GetPayment(Guid orderId)
     {
@@ -81,6 +93,7 @@ public class PaymentController : ControllerBase
         return Ok(payments);
     }
 
+    // REFUND PAYMENT
     [HttpPost("{id:guid}/refund")]
     public async Task<IActionResult> RefundPayment(Guid id)
     {
@@ -91,7 +104,8 @@ public class PaymentController : ControllerBase
             return NotFound("Payment not found.");
 
         if (payment.Status != "Successful")
-            return BadRequest("Only successful payments can be refunded.");
+            return BadRequest(
+                "Only successful payments can be refunded.");
 
         payment.Status = "Refunded";
         payment.UpdatedAt = DateTime.UtcNow;
@@ -100,8 +114,68 @@ public class PaymentController : ControllerBase
 
         return Ok(payment);
     }
+
+    // EVENT CONSUMER: INVENTORY RESERVED
+    [HttpPost("/api/events/inventory-reserved")]
+    public async Task<IActionResult> HandleInventoryReserved(
+        InventoryReservedEvent request)
+    {
+        if (request.OrderId == Guid.Empty || request.Amount <= 0)
+            return BadRequest("Invalid InventoryReserved event.");
+
+        var paymentRequest = new PaymentRequest
+        {
+            OrderId = request.OrderId,
+            Amount = request.Amount,
+            IdempotencyKey = $"ORDER-{request.OrderId}",
+            SimulateSuccess = true
+        };
+
+        var result = await ProcessPayment(paymentRequest);
+
+        if (result is not OkObjectResult okResult)
+            return result;
+
+        var payment = okResult.Value as PaymentTransaction;
+
+        if (payment == null)
+            return StatusCode(500, "Payment result unavailable.");
+
+        var eventType = payment.Status == "Successful"
+            ? "PaymentAuthorized"
+            : "PaymentFailed";
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            request.OrderId,
+            PaymentId = payment.Id,
+            payment.Amount,
+            payment.Status
+        });
+
+        var client = _httpClientFactory.CreateClient();
+
+        var eventResponse = await client.PostAsJsonAsync(
+            "https://localhost:7221/api/Events/publish",
+            new
+            {
+                EventType = eventType,
+                Payload = payload
+            });
+
+        eventResponse.EnsureSuccessStatusCode();
+
+        return Ok(new
+        {
+            message = "InventoryReserved event processed.",
+            paymentId = payment.Id,
+            paymentStatus = payment.Status,
+            publishedEvent = eventType
+        });
+    }
 }
 
+// PAYMENT REQUEST
 public class PaymentRequest
 {
     public Guid OrderId { get; set; }
@@ -111,4 +185,12 @@ public class PaymentRequest
     public string IdempotencyKey { get; set; } = string.Empty;
 
     public bool SimulateSuccess { get; set; }
+}
+
+// EVENT DTO
+public class InventoryReservedEvent
+{
+    public Guid OrderId { get; set; }
+
+    public decimal Amount { get; set; }
 }

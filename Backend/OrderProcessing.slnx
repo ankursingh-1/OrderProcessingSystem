@@ -1,4 +1,5 @@
 <Solution>
+  <Project Path="EventBus/EventBus.csproj" Id="eb6e7e34-0aff-4e96-bdd5-52fa68ef7979" />
   <Project Path="EventContracts/EventContracts.csproj" />
   <Project Path="InventoryService/InventoryService.csproj" />
   <Project Path="NotificationService/NotificationService.csproj" />

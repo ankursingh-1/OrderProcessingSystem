@@ -44,6 +44,10 @@ public class OrderDbContext : DbContext
                 .WithOne(x => x.Order)
                 .HasForeignKey(x => x.OrderId)
                 .OnDelete(DeleteBehavior.Cascade);
+
+            entity.Property(x => x.ShippingAddress)
+    .IsRequired()
+    .HasMaxLength(300);
         });
 
         modelBuilder.Entity<OrderItem>(entity =>

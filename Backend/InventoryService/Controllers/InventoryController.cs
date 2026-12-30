@@ -2,6 +2,8 @@
 using InventoryService.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Net.Http.Json;
+using System.Text.Json;
 
 namespace InventoryService.Controllers;
 
@@ -10,10 +12,14 @@ namespace InventoryService.Controllers;
 public class InventoryController : ControllerBase
 {
     private readonly InventoryDbContext _context;
+    private readonly IHttpClientFactory _httpClientFactory;
 
-    public InventoryController(InventoryDbContext context)
+    public InventoryController(
+        InventoryDbContext context,
+        IHttpClientFactory httpClientFactory)
     {
         _context = context;
+        _httpClientFactory = httpClientFactory;
     }
 
     // ADD PRODUCT STOCK
@@ -58,13 +64,16 @@ public class InventoryController : ControllerBase
 
     // RESERVE STOCK
     [HttpPost("reserve")]
-    public async Task<IActionResult> ReserveStock(ReserveStockRequest request)
+    public async Task<IActionResult> ReserveStock(
+        ReserveStockRequest request)
     {
         if (request.OrderId == Guid.Empty ||
             request.Items == null ||
             request.Items.Count == 0 ||
-            request.Items.Any(x => x.ProductId == Guid.Empty || x.Quantity <= 0) ||
-            request.Items.GroupBy(x => x.ProductId).Any(g => g.Count() > 1))
+            request.Items.Any(x =>
+                x.ProductId == Guid.Empty || x.Quantity <= 0) ||
+            request.Items.GroupBy(x => x.ProductId)
+                .Any(g => g.Count() > 1))
         {
             return BadRequest("Invalid reservation request.");
         }
@@ -81,13 +90,16 @@ public class InventoryController : ControllerBase
 
             if (existing.Count > 0)
             {
-                var sameRequest = existing.Count == request.Items.Count &&
-                    request.Items.All(item => existing.Any(reservation =>
-                        reservation.ProductId == item.ProductId &&
-                        reservation.Quantity == item.Quantity));
+                var sameRequest =
+                    existing.Count == request.Items.Count &&
+                    request.Items.All(item =>
+                        existing.Any(reservation =>
+                            reservation.ProductId == item.ProductId &&
+                            reservation.Quantity == item.Quantity));
 
                 if (!sameRequest)
-                    return Conflict("Order already has a different reservation.");
+                    return Conflict(
+                        "Order already has a different reservation.");
 
                 await transaction.CommitAsync();
 
@@ -103,7 +115,8 @@ public class InventoryController : ControllerBase
             foreach (var item in request.Items)
             {
                 var stock = await _context.ProductStocks
-                    .FirstOrDefaultAsync(x => x.ProductId == item.ProductId);
+                    .FirstOrDefaultAsync(
+                        x => x.ProductId == item.ProductId);
 
                 if (stock == null ||
                     stock.AvailableQuantity < item.Quantity)
@@ -142,7 +155,9 @@ public class InventoryController : ControllerBase
         catch (DbUpdateConcurrencyException)
         {
             await transaction.RollbackAsync();
-            return Conflict("Stock changed. Please retry the reservation.");
+
+            return Conflict(
+                "Stock changed. Please retry the reservation.");
         }
         catch
         {
@@ -156,7 +171,8 @@ public class InventoryController : ControllerBase
     public async Task<IActionResult> ReleaseStock(Guid orderId)
     {
         var reservations = await _context.InventoryReservations
-            .Where(x => x.OrderId == orderId && x.Status == "Reserved")
+            .Where(x =>
+                x.OrderId == orderId && x.Status == "Reserved")
             .ToListAsync();
 
         if (!reservations.Any())
@@ -168,7 +184,8 @@ public class InventoryController : ControllerBase
         foreach (var reservation in reservations)
         {
             var stock = await _context.ProductStocks
-                .FirstAsync(x => x.ProductId == reservation.ProductId);
+                .FirstAsync(x =>
+                    x.ProductId == reservation.ProductId);
 
             stock.AvailableQuantity += reservation.Quantity;
             stock.ReservedQuantity -= reservation.Quantity;
@@ -188,7 +205,8 @@ public class InventoryController : ControllerBase
     public async Task<IActionResult> ConfirmReservation(Guid orderId)
     {
         var reservations = await _context.InventoryReservations
-            .Where(x => x.OrderId == orderId && x.Status == "Reserved")
+            .Where(x =>
+                x.OrderId == orderId && x.Status == "Reserved")
             .ToListAsync();
 
         if (!reservations.Any())
@@ -200,7 +218,8 @@ public class InventoryController : ControllerBase
         foreach (var reservation in reservations)
         {
             var stock = await _context.ProductStocks
-                .FirstAsync(x => x.ProductId == reservation.ProductId);
+                .FirstAsync(x =>
+                    x.ProductId == reservation.ProductId);
 
             stock.ReservedQuantity -= reservation.Quantity;
             stock.UpdatedAt = DateTime.UtcNow;
@@ -213,7 +232,58 @@ public class InventoryController : ControllerBase
 
         return Ok("Inventory confirmed successfully.");
     }
+
+    // EVENT CONSUMER: ORDER CREATED
+    [HttpPost("/api/events/order-created")]
+    public async Task<IActionResult> HandleOrderCreated(
+        OrderCreatedEvent request)
+    {
+        if (request.OrderId == Guid.Empty ||
+            request.Items == null ||
+            request.Items.Count == 0)
+        {
+            return BadRequest("Invalid OrderCreated event.");
+        }
+
+        var reserveRequest = new ReserveStockRequest
+        {
+            OrderId = request.OrderId,
+            Items = request.Items
+        };
+
+        var reservationResult = await ReserveStock(reserveRequest);
+
+        if (reservationResult is not OkObjectResult)
+            return reservationResult;
+
+        var eventPayload = JsonSerializer.Serialize(new
+        {
+            request.OrderId,
+            request.Items
+        });
+
+        var client = _httpClientFactory.CreateClient();
+
+        var eventResponse = await client.PostAsJsonAsync(
+            "https://localhost:7221/api/Events/publish",
+            new
+            {
+                EventType = "InventoryReserved",
+                Payload = eventPayload
+            });
+
+        eventResponse.EnsureSuccessStatusCode();
+
+        return Ok(new
+        {
+            message = "OrderCreated event processed successfully.",
+            orderId = request.OrderId,
+            nextEvent = "InventoryReserved"
+        });
+    }
 }
+
+// REQUEST DTOs
 
 public class ReserveStockRequest
 {
@@ -227,4 +297,13 @@ public class ReserveStockItem
     public Guid ProductId { get; set; }
 
     public int Quantity { get; set; }
+}
+
+// EVENT DTO
+
+public class OrderCreatedEvent
+{
+    public Guid OrderId { get; set; }
+
+    public List<ReserveStockItem> Items { get; set; } = new();
 }

@@ -13,6 +13,4 @@ public class ProductStock
     public int ReservedQuantity { get; set; }
 
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
-
-    public byte[] RowVersion { get; set; } = Array.Empty<byte>();
 }

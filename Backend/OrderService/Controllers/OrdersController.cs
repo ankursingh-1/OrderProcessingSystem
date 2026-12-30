@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using OrderService.Data;
 using OrderService.DTOs;
 using OrderService.Models;
+using System.Net.Http.Json;
 
 namespace OrderService.Controllers;
 
@@ -11,10 +12,12 @@ namespace OrderService.Controllers;
 public class OrdersController : ControllerBase
 {
     private readonly OrderDbContext _context;
+    private readonly IHttpClientFactory _httpClientFactory;
 
-    public OrdersController(OrderDbContext context)
+    public OrdersController(OrderDbContext context,IHttpClientFactory httpClientFactory)
     {
         _context = context;
+        _httpClientFactory = httpClientFactory;
     }
 
     // CREATE ORDER
@@ -38,12 +41,17 @@ public class OrdersController : ControllerBase
         {
             return BadRequest("Invalid order item details.");
         }
+        if (string.IsNullOrWhiteSpace(request.ShippingAddress))
+        {
+            return BadRequest("Shipping address is required.");
+        }
 
         var order = new Order
         {
             Id = Guid.NewGuid(),
             CustomerName = request.CustomerName,
             CustomerEmail = request.CustomerEmail,
+            ShippingAddress = request.ShippingAddress,
             Status = OrderStatus.Pending,
             CreatedAt = DateTime.UtcNow,
             Items = request.Items.Select(item => new OrderItem
@@ -136,5 +144,227 @@ public class OrdersController : ControllerBase
             orderId = order.Id,
             status = order.Status.ToString()
         });
+    }
+
+    // PROCESS ORDER - SAGA WORKFLOW
+    [HttpPost("{id:guid}/process")]
+    public async Task<IActionResult> ProcessOrder(Guid id,
+        [FromQuery] bool simulatePaymentSuccess = true)
+    {
+        var order = await _context.Orders
+            .Include(x => x.Items)
+            .Include(x => x.History)
+            .FirstOrDefaultAsync(x => x.Id == id);
+
+        if (order == null)
+            return NotFound("Order not found.");
+
+        if (order.Status != OrderStatus.Pending)
+            return BadRequest($"Order cannot be processed. Current status: {order.Status}");
+
+        void AddHistory(string status, string message)
+        {
+            order.History.Add(new OrderHistory
+            {
+                Id = Guid.NewGuid(),
+                Status = status,
+                Message = message,
+                CreatedAt = DateTime.UtcNow
+            });
+        }
+
+        var inventoryClient = _httpClientFactory.CreateClient("InventoryService");
+        var paymentClient = _httpClientFactory.CreateClient("PaymentService");
+        var shippingClient = _httpClientFactory.CreateClient("ShippingService");
+        var notificationClient = _httpClientFactory.CreateClient("NotificationService");
+
+        // 1. RESERVE INVENTORY
+        order.Status = OrderStatus.InventoryReserved;
+        AddHistory("InventoryReserved", "Inventory reservation started.");
+
+        try
+        {
+            var inventoryResponse = await inventoryClient.PostAsJsonAsync("api/inventory/reserve",
+                new
+                {
+                    orderId = order.Id,
+                    items = order.Items.Select(x => new
+                    {
+                        productId = x.ProductId,
+                        quantity = x.Quantity
+                    })
+                });
+
+            if (!inventoryResponse.IsSuccessStatusCode)
+            {
+                order.Status = OrderStatus.Cancelled;
+                AddHistory("InventoryReservationFailed", "Inventory reservation failed.");
+
+                await _context.SaveChangesAsync();
+
+                return BadRequest("Insufficient inventory. Order cancelled.");
+            }
+
+            AddHistory("InventoryReserved", "Inventory reserved successfully.");
+
+            // 2. PROCESS PAYMENT
+            order.Status = OrderStatus.PaymentProcessing;
+
+            var paymentResponse = await paymentClient.PostAsJsonAsync(
+                "api/payment/process",
+                new
+                {
+                    orderId = order.Id,
+                    amount = order.TotalAmount,
+                    idempotencyKey = order.Id.ToString(),
+                    simulateSuccess = simulatePaymentSuccess
+                });
+
+            if (!paymentResponse.IsSuccessStatusCode)
+            {
+                await inventoryClient.PostAsync(
+                    $"api/inventory/release/{order.Id}", null);
+
+                order.Status = OrderStatus.Cancelled;
+                AddHistory("PaymentFailed", "Payment failed. Inventory released.");
+
+                await _context.SaveChangesAsync();
+
+                return BadRequest("Payment failed. Order cancelled.");
+            }
+
+            var payment = await paymentResponse.Content
+                .ReadFromJsonAsync<PaymentResult>();
+
+            if (payment == null || payment.Status != "Successful")
+            {
+                await inventoryClient.PostAsync(
+                    $"api/inventory/release/{order.Id}", null);
+
+                order.Status = OrderStatus.Cancelled;
+                AddHistory("PaymentFailed", "Payment was unsuccessful. Inventory released.");
+
+                await _context.SaveChangesAsync();
+
+                return BadRequest("Payment failed. Order cancelled.");
+            }
+
+            AddHistory("PaymentAuthorized", "Payment successful.");
+
+            // 3. CONFIRM INVENTORY
+            var confirmResponse = await inventoryClient.PostAsync(
+                $"api/inventory/confirm/{order.Id}", null);
+
+            if (!confirmResponse.IsSuccessStatusCode)
+            {
+                await paymentClient.PostAsync(
+                    $"api/payment/{payment.Id}/refund", null);
+
+                await inventoryClient.PostAsync(
+                    $"api/inventory/release/{order.Id}", null);
+
+                order.Status = OrderStatus.Cancelled;
+                AddHistory("PaymentRefunded", "Inventory confirmation failed. Payment refunded.");
+
+                await _context.SaveChangesAsync();
+
+                return BadRequest("Inventory confirmation failed. Payment refunded.");
+            }
+
+            // 4. CONFIRM ORDER
+            order.Status = OrderStatus.Confirmed;
+            order.UpdatedAt = DateTime.UtcNow;
+
+            AddHistory("OrderConfirmed", "Order confirmed successfully.");
+
+            await _context.SaveChangesAsync();
+
+            // 5. CREATE SHIPMENT (RETRY 3 TIMES)
+            HttpResponseMessage? shipmentResponse = null;
+
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                try
+                {
+                    shipmentResponse = await shippingClient.PostAsJsonAsync(
+                        "api/shipment/create",
+                        new
+                        {
+                            orderId = order.Id,
+                            customerName = order.CustomerName,
+                            shippingAddress = order.ShippingAddress
+                        });
+
+                    if (shipmentResponse.IsSuccessStatusCode)
+                        break;
+                }
+                catch (HttpRequestException)
+                {
+                    // Retry shipment creation.
+                }
+
+                await Task.Delay(1000 * attempt);
+            }
+
+            if (shipmentResponse == null || !shipmentResponse.IsSuccessStatusCode)
+            {
+                AddHistory("ShipmentPending", "Shipment creation failed after 3 attempts.");
+                await _context.SaveChangesAsync();
+
+                return Ok(new
+                {
+                    message = "Order confirmed. Shipment pending retry.",
+                    orderId = order.Id,
+                    status = order.Status.ToString()
+                });
+            }
+
+            AddHistory("ShipmentCreated", "Shipment created successfully.");
+
+            // 6. SEND NOTIFICATION RECORD
+            try
+            {
+                await notificationClient.PostAsJsonAsync(
+                    "api/notification/send",
+                    new
+                    {
+                        eventId = order.Id,
+                        orderId = order.Id,
+                        customerEmail = order.CustomerEmail,
+                        type = "OrderConfirmed",
+                        message = "Your order has been confirmed and shipment created."
+                    });
+
+                AddHistory("NotificationSent", "Order notification recorded.");
+            }
+            catch (HttpRequestException)
+            {
+                AddHistory("NotificationFailed", "Notification service unavailable.");
+            }
+
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                message = "Order processed successfully.",
+                orderId = order.Id,
+                status = order.Status.ToString()
+            });
+        }
+        catch (HttpRequestException ex)
+        {
+            order.Status = OrderStatus.Failed;
+            AddHistory("ProcessingFailed", ex.Message);
+
+            await _context.SaveChangesAsync();
+
+            return StatusCode(503, "A dependent service is unavailable.");
+        }
+    }
+
+    private class PaymentResult
+    {
+        public Guid Id { get; set; }
+        public string Status { get; set; } = string.Empty;
     }
 }

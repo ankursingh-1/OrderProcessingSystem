@@ -8,6 +8,8 @@ public class Order
 
     public string CustomerEmail { get; set; } = string.Empty;
 
+    public string ShippingAddress { get; set; } = string.Empty;
+
     public decimal TotalAmount { get; set; }
 
     public OrderStatus Status { get; set; } = OrderStatus.Pending;

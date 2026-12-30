@@ -26,8 +26,8 @@ public class InventoryDbContext : DbContext
                 .HasMaxLength(150)
                 .IsRequired();
 
-            entity.Property(x => x.RowVersion)
-                .IsRowVersion();
+            //entity.Property(x => x.RowVersion)
+            //    .IsRowVersion();
         });
 
         modelBuilder.Entity<InventoryReservation>(entity =>
