@@ -109,3 +109,76 @@ code {
   padding: 4px 8px;
   background: var(--code-bg);
 }
+
+
+body {
+  margin: 0;
+  background-color: #f5f6f8;
+  font-family: Arial, sans-serif;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+.card {
+  border-radius: 6px;
+}
+
+.form-label {
+  font-weight: 500;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  min-height: 100%;
+  width: 100%;
+}
+
+body {
+  background: #f5f6f8;
+  color: #212529;
+  font-family: Arial, sans-serif;
+  font-size: 14px;
+}
+
+.container-fluid {
+  padding: 0;
+}
+
+.form-control {
+  width: 100%;
+  min-height: 38px;
+  font-size: 14px;
+  background-color: #fff;
+  color: #212529;
+}
+
+.form-control:focus {
+  border-color: #86b7fe;
+  box-shadow: 0 0 0 0.2rem rgba(13, 110, 253, 0.15);
+}
+
+.card {
+  border: 1px solid #dee2e6;
+  border-radius: 6px;
+}
+
+.card-body {
+  padding: 24px;
+}
+
+.form-label {
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+
+textarea {
+  resize: vertical;
+}

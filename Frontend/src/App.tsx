@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+
 import Dashboard from "./pages/Dashboard";
 import CreateOrder from "./pages/CreateOrder";
 import Orders from "./pages/Orders";
@@ -10,7 +11,7 @@ import EventLogs from "./pages/EventLogs";
 function App() {
   const [page, setPage] = useState("Dashboard");
 
-  const pages: Record<string, React.ReactNode> = {
+  const pages: Record<string, ReactNode> = {
     Dashboard: <Dashboard />,
     "Create Order": <CreateOrder />,
     Orders: <Orders />,
@@ -20,14 +21,18 @@ function App() {
     "Event Logs": <EventLogs />,
   };
 
+  const menuItems = Object.keys(pages);
+
   return (
     <div className="container-fluid">
       <div className="row">
+
+        {/* Sidebar */}
         <div className="col-md-2 bg-dark text-white min-vh-100 p-3">
-          <h5>Order System</h5>
+          <h5>Order Processing</h5>
           <hr />
 
-          {Object.keys(pages).map((item) => (
+          {menuItems.map((item) => (
             <button
               key={item}
               className={`btn w-100 text-start mb-2 ${
@@ -40,10 +45,20 @@ function App() {
           ))}
         </div>
 
+        {/* Main Content */}
         <div className="col-md-10 p-4">
-          <h3>{page}</h3>
+
+          <div className="d-flex justify-content-between align-items-center">
+            <h3>{page}</h3>
+            <span className="badge bg-success">Order System</span>
+          </div>
+
           <hr />
-          {pages[page]}
+
+          <div>
+            {pages[page]}
+          </div>
+
         </div>
       </div>
     </div>
