@@ -81,7 +81,7 @@ public class PaymentController : ControllerBase
         return Ok(payment);
     }
 
-    // GET PAYMENT
+    // GET PAYMENT BY ORDER
     [HttpGet("order/{orderId:guid}")]
     public async Task<IActionResult> GetPayment(Guid orderId)
     {
@@ -120,15 +120,21 @@ public class PaymentController : ControllerBase
     public async Task<IActionResult> HandleInventoryReserved(
         InventoryReservedEvent request)
     {
-        if (request.OrderId == Guid.Empty || request.Amount <= 0)
+        if (request.OrderId == Guid.Empty ||
+            request.Amount <= 0 ||
+            string.IsNullOrWhiteSpace(request.CustomerName) ||
+            string.IsNullOrWhiteSpace(request.CustomerEmail) ||
+            string.IsNullOrWhiteSpace(request.ShippingAddress))
+        {
             return BadRequest("Invalid InventoryReserved event.");
+        }
 
         var paymentRequest = new PaymentRequest
         {
             OrderId = request.OrderId,
             Amount = request.Amount,
             IdempotencyKey = $"ORDER-{request.OrderId}",
-            SimulateSuccess = true
+            SimulateSuccess = request.SimulateSuccess
         };
 
         var result = await ProcessPayment(paymentRequest);
@@ -147,15 +153,18 @@ public class PaymentController : ControllerBase
 
         var payload = JsonSerializer.Serialize(new
         {
-            request.OrderId,
-            PaymentId = payment.Id,
-            payment.Amount,
-            payment.Status
+            orderId = request.OrderId,
+            paymentId = payment.Id,
+            amount = payment.Amount,
+            status = payment.Status,
+            customerName = request.CustomerName,
+            customerEmail = request.CustomerEmail,
+            shippingAddress = request.ShippingAddress
         });
 
         var client = _httpClientFactory.CreateClient();
 
-        var eventResponse = await client.PostAsJsonAsync(
+        var response = await client.PostAsJsonAsync(
             "https://localhost:7221/api/Events/publish",
             new
             {
@@ -163,7 +172,7 @@ public class PaymentController : ControllerBase
                 Payload = payload
             });
 
-        eventResponse.EnsureSuccessStatusCode();
+        response.EnsureSuccessStatusCode();
 
         return Ok(new
         {
@@ -175,7 +184,7 @@ public class PaymentController : ControllerBase
     }
 }
 
-// PAYMENT REQUEST
+// PAYMENT REQUEST DTO
 public class PaymentRequest
 {
     public Guid OrderId { get; set; }
@@ -187,10 +196,18 @@ public class PaymentRequest
     public bool SimulateSuccess { get; set; }
 }
 
-// EVENT DTO
+// INVENTORY RESERVED EVENT DTO
 public class InventoryReservedEvent
 {
     public Guid OrderId { get; set; }
 
     public decimal Amount { get; set; }
+
+    public string CustomerName { get; set; } = string.Empty;
+
+    public string CustomerEmail { get; set; } = string.Empty;
+
+    public string ShippingAddress { get; set; } = string.Empty;
+
+    public bool SimulateSuccess { get; set; } = true;
 }

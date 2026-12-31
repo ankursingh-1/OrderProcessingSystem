@@ -78,6 +78,49 @@ public class OrdersController : ControllerBase
 
         await _context.SaveChangesAsync();
 
+        // Publish OrderCreated Event
+        try
+        {
+            var client = _httpClientFactory.CreateClient();
+
+            var payload = new
+            {
+                orderId = order.Id,
+                customerName = order.CustomerName,
+                customerEmail = order.CustomerEmail,
+                shippingAddress = order.ShippingAddress,
+                amount = order.TotalAmount,
+                items = order.Items.Select(item => new
+                {
+                    productId = item.ProductId,
+                    quantity = item.Quantity,
+                    productName = item.ProductName,
+                    unitPrice = item.UnitPrice
+                }).ToList()
+            };
+
+            var eventPayload = System.Text.Json.JsonSerializer.Serialize(payload);
+
+            var eventResponse = await client.PostAsJsonAsync(
+                "https://localhost:7221/api/Events/publish",
+                new
+                {
+                    EventType = "OrderCreated",
+                    Payload = eventPayload
+                });
+
+            eventResponse.EnsureSuccessStatusCode();
+        }
+        catch (HttpRequestException ex)
+        {
+            return StatusCode(503, new
+            {
+                message = "Order saved, but event publishing failed.",
+                orderId = order.Id,
+                error = ex.Message
+            });
+        }
+
         return CreatedAtAction(
             nameof(GetOrderById),
             new { id = order.Id },
@@ -109,6 +152,95 @@ public class OrdersController : ControllerBase
             return NotFound("Order not found.");
 
         return Ok(order);
+    }
+
+    // HANDLE SHIPMENT CREATED EVENT
+    [HttpPost("/api/events/shipment-created")]
+    public async Task<IActionResult> HandleShipmentCreated(
+        [FromBody] ShipmentCreatedEvent request,
+        CancellationToken cancellationToken)
+    {
+        if (request.EventId == Guid.Empty ||
+            request.OrderId == Guid.Empty ||
+            string.IsNullOrWhiteSpace(request.TrackingNumber))
+        {
+            return BadRequest("Invalid ShipmentCreated event.");
+        }
+
+        await using var transaction =
+            await _context.Database.BeginTransactionAsync(
+                System.Data.IsolationLevel.Serializable,
+                cancellationToken);
+
+        var orderExists = await _context.Orders
+            .AnyAsync(x => x.Id == request.OrderId, cancellationToken);
+
+        if (!orderExists)
+            return NotFound("Order not found.");
+
+        // Duplicate event protection
+        var alreadyProcessed = await _context.OrderHistories
+            .AnyAsync(x =>
+                x.OrderId == request.OrderId &&
+                x.Status == "ShipmentCreated",
+                cancellationToken);
+
+        if (alreadyProcessed)
+        {
+            await transaction.CommitAsync(cancellationToken);
+
+            return Ok(new
+            {
+                message = "Shipment event already processed.",
+                orderId = request.OrderId,
+                status = OrderStatus.Confirmed.ToString()
+            });
+        }
+
+        // Update order without tracked entity update
+        var updated = await _context.Orders
+            .Where(x => x.Id == request.OrderId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, OrderStatus.Confirmed)
+                .SetProperty(x => x.UpdatedAt, DateTime.UtcNow),
+                cancellationToken);
+
+        if (updated != 1)
+            return NotFound("Order not found.");
+
+        // Save order history
+        _context.OrderHistories.Add(new OrderHistory
+        {
+            Id = Guid.NewGuid(),
+            OrderId = request.OrderId,
+            Status = "ShipmentCreated",
+            Message =
+                $"Shipment created successfully. Tracking: {request.TrackingNumber}",
+            CreatedAt = DateTime.UtcNow
+        });
+
+        await _context.SaveChangesAsync(cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
+
+        return Ok(new
+        {
+            message = "Order status updated successfully.",
+            orderId = request.OrderId,
+            status = OrderStatus.Confirmed.ToString(),
+            trackingNumber = request.TrackingNumber
+        });
+    }
+
+    // EVENT DTO
+    public class ShipmentCreatedEvent
+    {
+        public Guid EventId { get; set; }
+        public Guid OrderId { get; set; }
+        public string TrackingNumber { get; set; } = string.Empty;
+        public string Status { get; set; } = string.Empty;
+        public string CustomerName { get; set; } = string.Empty;
+        public string CustomerEmail { get; set; } = string.Empty;
     }
 
     // CANCEL ORDER

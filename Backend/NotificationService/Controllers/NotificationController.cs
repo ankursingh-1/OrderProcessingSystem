@@ -16,8 +16,10 @@ public class NotificationController : ControllerBase
         _context = context;
     }
 
+    // SEND NOTIFICATION
     [HttpPost("send")]
-    public async Task<IActionResult> SendNotification(NotificationRequest request)
+    public async Task<IActionResult> SendNotification(
+        NotificationRequest request)
     {
         if (request.EventId == Guid.Empty ||
             request.OrderId == Guid.Empty ||
@@ -66,6 +68,7 @@ public class NotificationController : ControllerBase
         return Ok(notification);
     }
 
+    // GET NOTIFICATIONS
     [HttpGet]
     public async Task<IActionResult> GetNotifications()
     {
@@ -74,6 +77,7 @@ public class NotificationController : ControllerBase
             .ToListAsync());
     }
 
+    // GET NOTIFICATIONS BY ORDER
     [HttpGet("order/{orderId:guid}")]
     public async Task<IActionResult> GetByOrder(Guid orderId)
     {
@@ -82,8 +86,36 @@ public class NotificationController : ControllerBase
             .OrderByDescending(x => x.CreatedAt)
             .ToListAsync());
     }
+
+    // EVENT CONSUMER: SHIPMENT CREATED
+    [HttpPost("/api/events/shipment-created")]
+    public async Task<IActionResult> HandleShipmentCreated(
+        ShipmentCreatedEvent request)
+    {
+        if (request.EventId == Guid.Empty ||
+            request.OrderId == Guid.Empty ||
+            string.IsNullOrWhiteSpace(request.CustomerEmail))
+        {
+            return BadRequest("Invalid ShipmentCreated event.");
+        }
+
+        var notificationRequest = new NotificationRequest
+        {
+            EventId = request.EventId,
+            OrderId = request.OrderId,
+            CustomerEmail = request.CustomerEmail,
+            Type = "ShipmentCreated",
+            Message =
+                $"Your order shipment has been created. Tracking Number: {request.TrackingNumber}"
+        };
+
+        var result = await SendNotification(notificationRequest);
+
+        return result;
+    }
 }
 
+// NOTIFICATION REQUEST
 public class NotificationRequest
 {
     public Guid EventId { get; set; }
@@ -95,4 +127,16 @@ public class NotificationRequest
     public string Type { get; set; } = string.Empty;
 
     public string Message { get; set; } = string.Empty;
+}
+
+// SHIPMENT EVENT DTO
+public class ShipmentCreatedEvent
+{
+    public Guid EventId { get; set; }
+
+    public Guid OrderId { get; set; }
+
+    public string CustomerEmail { get; set; } = string.Empty;
+
+    public string TrackingNumber { get; set; } = string.Empty;
 }

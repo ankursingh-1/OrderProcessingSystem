@@ -12,6 +12,8 @@ public class EventDispatcher : BackgroundService
     private readonly IConfiguration _configuration;
     private readonly ILogger<EventDispatcher> _logger;
 
+    private const int MaxAttempts = 3;
+
     public EventDispatcher(
         IServiceScopeFactory scopeFactory,
         IHttpClientFactory httpClientFactory,
@@ -29,21 +31,83 @@ public class EventDispatcher : BackgroundService
     {
         _logger.LogInformation("Event Dispatcher started.");
 
+        // Recover events interrupted by an EventBus restart.
+        await RecoverInterruptedEvents(stoppingToken);
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 await ProcessPendingEvents(stoppingToken);
             }
+            catch (OperationCanceledException)
+                when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Dispatcher error.");
             }
 
-            await Task.Delay(2000, stoppingToken);
+            try
+            {
+                await Task.Delay(2000, stoppingToken);
+            }
+            catch (OperationCanceledException)
+                when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+
+        _logger.LogInformation("Event Dispatcher stopped.");
+    }
+
+    // RECOVER INTERRUPTED EVENTS
+    private async Task RecoverInterruptedEvents(
+        CancellationToken cancellationToken)
+    {
+        using var scope = _scopeFactory.CreateScope();
+
+        var db = scope.ServiceProvider
+            .GetRequiredService<EventBusDbContext>();
+
+        var interruptedEvents = await db.EventMessages
+            .Where(x => x.Status == "Processing")
+            .ToListAsync(cancellationToken);
+
+        foreach (var eventMessage in interruptedEvents)
+        {
+            if (eventMessage.Attempts >= MaxAttempts)
+            {
+                eventMessage.Status = "DeadLetter";
+                eventMessage.NextAttemptAt = null;
+
+                eventMessage.ErrorMessage =
+                    "Maximum attempts reached before EventBus restart.";
+            }
+            else
+            {
+                eventMessage.Status = "Failed";
+                eventMessage.NextAttemptAt = DateTime.UtcNow;
+
+                eventMessage.ErrorMessage =
+                    "Event recovered after EventBus restart.";
+            }
+        }
+
+        if (interruptedEvents.Count > 0)
+        {
+            await db.SaveChangesAsync(cancellationToken);
+
+            _logger.LogWarning(
+                "Recovered {Count} interrupted events.",
+                interruptedEvents.Count);
         }
     }
 
+    // PROCESS PENDING EVENTS
     private async Task ProcessPendingEvents(
         CancellationToken cancellationToken)
     {
@@ -53,9 +117,10 @@ public class EventDispatcher : BackgroundService
             .GetRequiredService<EventBusDbContext>();
 
         var events = await db.EventMessages
-            .Where(x => x.Status == "Pending" ||
+            .Where(x =>
+                x.Status == "Pending" ||
                 (x.Status == "Failed" &&
-                 x.Attempts < 3 &&
+                 x.Attempts < MaxAttempts &&
                  (x.NextAttemptAt == null ||
                   x.NextAttemptAt <= DateTime.UtcNow)))
             .OrderBy(x => x.CreatedAt)
@@ -64,6 +129,8 @@ public class EventDispatcher : BackgroundService
 
         foreach (var eventMessage in events)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             try
             {
                 eventMessage.Status = "Processing";
@@ -71,79 +138,163 @@ public class EventDispatcher : BackgroundService
 
                 await db.SaveChangesAsync(cancellationToken);
 
-                var endpoint = GetEndpoint(eventMessage.EventType);
+                var endpoints =
+                    GetEndpoints(eventMessage.EventType);
 
-                if (string.IsNullOrWhiteSpace(endpoint))
-                    throw new Exception("Event endpoint not configured.");
+                if (endpoints.Count == 0)
+                {
+                    throw new InvalidOperationException(
+                        $"No endpoints configured for event: {eventMessage.EventType}");
+                }
+
+                var payload =
+                    JsonSerializer.Deserialize<JsonElement>(
+                        eventMessage.Payload);
 
                 var client = _httpClientFactory.CreateClient();
 
-                var payload = JsonSerializer.Deserialize<JsonElement>(
-                    eventMessage.Payload);
+                client.Timeout = TimeSpan.FromSeconds(30);
 
-                var response = await client.PostAsJsonAsync(
-                    endpoint, payload, cancellationToken);
+                foreach (var endpoint in endpoints)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                response.EnsureSuccessStatusCode();
+                    var response = await client.PostAsJsonAsync(
+                        endpoint,
+                        payload,
+                        cancellationToken);
+
+                    var responseBody =
+                        await response.Content.ReadAsStringAsync(
+                            cancellationToken);
+
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        throw new HttpRequestException(
+                            $"Service: {endpoint} | " +
+                            $"Status: {(int)response.StatusCode} | " +
+                            $"Response: {responseBody}");
+                    }
+
+                    _logger.LogInformation(
+                        "Event {EventId} dispatched to {Endpoint}.",
+                        eventMessage.Id,
+                        endpoint);
+                }
 
                 eventMessage.Status = "Processed";
                 eventMessage.ProcessedAt = DateTime.UtcNow;
+                eventMessage.NextAttemptAt = null;
                 eventMessage.ErrorMessage = null;
+
+                _logger.LogInformation(
+                    "Event {EventId} ({EventType}) processed successfully.",
+                    eventMessage.Id,
+                    eventMessage.EventType);
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                // Leave Processing status for recovery on next startup.
+                throw;
             }
             catch (Exception ex)
             {
                 eventMessage.ErrorMessage = ex.Message;
 
-                if (eventMessage.Attempts >= 3)
+                if (eventMessage.Attempts >= MaxAttempts)
                 {
                     eventMessage.Status = "DeadLetter";
+                    eventMessage.NextAttemptAt = null;
+
+                    _logger.LogError(
+                        ex,
+                        "Event {EventId} moved to DeadLetter.",
+                        eventMessage.Id);
                 }
                 else
                 {
                     eventMessage.Status = "Failed";
-                    eventMessage.NextAttemptAt =
-                        DateTime.UtcNow.AddSeconds(10);
-                }
 
-                _logger.LogError(
-                    ex, "Event {EventId} failed.", eventMessage.Id);
+                    var retryDelay = Math.Min(
+                        5 * Math.Pow(
+                            2,
+                            eventMessage.Attempts - 1),
+                        60);
+
+                    eventMessage.NextAttemptAt =
+                        DateTime.UtcNow.AddSeconds(retryDelay);
+
+                    _logger.LogWarning(
+                        ex,
+                        "Event {EventId} failed. Retry {Attempt}/{MaxAttempts} scheduled after {Delay} seconds.",
+                        eventMessage.Id,
+                        eventMessage.Attempts,
+                        MaxAttempts,
+                        retryDelay);
+                }
             }
 
             await db.SaveChangesAsync(cancellationToken);
         }
     }
 
-    private string? GetEndpoint(string eventType)
+    // EVENT ROUTING
+    private List<string> GetEndpoints(string eventType)
     {
-        var service = eventType switch
+        var routes = eventType switch
         {
-            "OrderCreated" => "InventoryService",
-            "InventoryReserved" => "PaymentService",
-            "PaymentAuthorized" => "InventoryService",
-            "PaymentFailed" => "InventoryService",
-            "InventoryConfirmed" => "ShippingService",
-            "ShipmentCreated" => "NotificationService",
-            _ => null
+            "OrderCreated" => new[]
+            {
+                ("InventoryService", "api/events/order-created")
+            },
+
+            "InventoryReserved" => new[]
+            {
+                ("PaymentService", "api/events/inventory-reserved")
+            },
+
+            "PaymentAuthorized" => new[]
+            {
+                ("InventoryService", "api/events/payment-authorized")
+            },
+
+            "PaymentFailed" => new[]
+            {
+                ("InventoryService", "api/events/payment-failed")
+            },
+
+            "InventoryConfirmed" => new[]
+            {
+                ("ShippingService", "api/events/inventory-confirmed")
+            },
+
+            "ShipmentCreated" => new[]
+            {
+                ("NotificationService", "api/events/shipment-created"),
+                ("OrderService", "api/events/shipment-created")
+            },
+
+            _ => Array.Empty<(string Service, string Path)>()
         };
 
-        var path = eventType switch
+        var endpoints = new List<string>();
+
+        foreach (var route in routes)
         {
-            "OrderCreated" => "api/events/order-created",
-            "InventoryReserved" => "api/events/inventory-reserved",
-            "PaymentAuthorized" => "api/events/payment-authorized",
-            "PaymentFailed" => "api/events/payment-failed",
-            "InventoryConfirmed" => "api/events/inventory-confirmed",
-            "ShipmentCreated" => "api/events/shipment-created",
-            _ => null
-        };
+            var baseUrl =
+                _configuration[$"ServiceUrls:{route.Item1}"];
 
-        if (service == null || path == null)
-            return null;
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                throw new InvalidOperationException(
+                    $"Service URL missing: {route.Item1}");
+            }
 
-        var baseUrl = _configuration[$"ServiceUrls:{service}"];
+            endpoints.Add(
+                $"{baseUrl.TrimEnd('/')}/{route.Item2}");
+        }
 
-        return string.IsNullOrWhiteSpace(baseUrl)
-            ? null
-            : $"{baseUrl.TrimEnd('/')}/{path}";
+        return endpoints;
     }
 }

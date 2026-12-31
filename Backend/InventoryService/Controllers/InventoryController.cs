@@ -22,22 +22,17 @@ public class InventoryController : ControllerBase
         _httpClientFactory = httpClientFactory;
     }
 
-    // ADD PRODUCT STOCK
     [HttpPost("products")]
     public async Task<IActionResult> AddProduct(ProductStock product)
     {
         if (product.ProductId == Guid.Empty ||
             string.IsNullOrWhiteSpace(product.ProductName) ||
             product.AvailableQuantity < 0)
-        {
             return BadRequest("Invalid product details.");
-        }
 
         if (await _context.ProductStocks.AnyAsync(
             x => x.ProductId == product.ProductId))
-        {
             return Conflict("Product already exists.");
-        }
 
         var stock = new ProductStock
         {
@@ -53,16 +48,12 @@ public class InventoryController : ControllerBase
         return Ok(stock);
     }
 
-    // GET INVENTORY
     [HttpGet("products")]
     public async Task<IActionResult> GetInventory()
     {
-        var products = await _context.ProductStocks.ToListAsync();
-
-        return Ok(products);
+        return Ok(await _context.ProductStocks.ToListAsync());
     }
 
-    // RESERVE STOCK
     [HttpPost("reserve")]
     public async Task<IActionResult> ReserveStock(
         ReserveStockRequest request)
@@ -93,9 +84,9 @@ public class InventoryController : ControllerBase
                 var sameRequest =
                     existing.Count == request.Items.Count &&
                     request.Items.All(item =>
-                        existing.Any(reservation =>
-                            reservation.ProductId == item.ProductId &&
-                            reservation.Quantity == item.Quantity));
+                        existing.Any(r =>
+                            r.ProductId == item.ProductId &&
+                            r.Quantity == item.Quantity));
 
                 if (!sameRequest)
                     return Conflict(
@@ -155,9 +146,7 @@ public class InventoryController : ControllerBase
         catch (DbUpdateConcurrencyException)
         {
             await transaction.RollbackAsync();
-
-            return Conflict(
-                "Stock changed. Please retry the reservation.");
+            return Conflict("Stock changed. Please retry.");
         }
         catch
         {
@@ -166,7 +155,6 @@ public class InventoryController : ControllerBase
         }
     }
 
-    // RELEASE STOCK
     [HttpPost("release/{orderId:guid}")]
     public async Task<IActionResult> ReleaseStock(Guid orderId)
     {
@@ -176,7 +164,15 @@ public class InventoryController : ControllerBase
             .ToListAsync();
 
         if (!reservations.Any())
-            return NotFound("Active reservations not found.");
+        {
+            var released = await _context.InventoryReservations
+                .AnyAsync(x =>
+                    x.OrderId == orderId && x.Status == "Released");
+
+            return released
+                ? Ok("Inventory already released.")
+                : NotFound("Active reservations not found.");
+        }
 
         await using var transaction =
             await _context.Database.BeginTransactionAsync();
@@ -200,7 +196,6 @@ public class InventoryController : ControllerBase
         return Ok("Inventory released successfully.");
     }
 
-    // CONFIRM STOCK
     [HttpPost("confirm/{orderId:guid}")]
     public async Task<IActionResult> ConfirmReservation(Guid orderId)
     {
@@ -210,7 +205,15 @@ public class InventoryController : ControllerBase
             .ToListAsync();
 
         if (!reservations.Any())
-            return NotFound("Active reservations not found.");
+        {
+            var confirmed = await _context.InventoryReservations
+                .AnyAsync(x =>
+                    x.OrderId == orderId && x.Status == "Confirmed");
+
+            return confirmed
+                ? Ok("Inventory already confirmed.")
+                : NotFound("Active reservations not found.");
+        }
 
         await using var transaction =
             await _context.Database.BeginTransactionAsync();
@@ -233,14 +236,18 @@ public class InventoryController : ControllerBase
         return Ok("Inventory confirmed successfully.");
     }
 
-    // EVENT CONSUMER: ORDER CREATED
+    // ORDER CREATED EVENT
     [HttpPost("/api/events/order-created")]
     public async Task<IActionResult> HandleOrderCreated(
         OrderCreatedEvent request)
     {
         if (request.OrderId == Guid.Empty ||
             request.Items == null ||
-            request.Items.Count == 0)
+            request.Items.Count == 0 ||
+            request.Amount <= 0 ||
+            string.IsNullOrWhiteSpace(request.CustomerName) ||
+            string.IsNullOrWhiteSpace(request.CustomerEmail) ||
+            string.IsNullOrWhiteSpace(request.ShippingAddress))
         {
             return BadRequest("Invalid OrderCreated event.");
         }
@@ -251,34 +258,132 @@ public class InventoryController : ControllerBase
             Items = request.Items
         };
 
-        var reservationResult = await ReserveStock(reserveRequest);
+        var result = await ReserveStock(reserveRequest);
 
-        if (reservationResult is not OkObjectResult)
-            return reservationResult;
+        if (result is not OkObjectResult)
+            return result;
 
-        var eventPayload = JsonSerializer.Serialize(new
+        var payload = JsonSerializer.Serialize(new
         {
-            request.OrderId,
-            request.Items
+            orderId = request.OrderId,
+            amount = request.Amount,
+            customerName = request.CustomerName,
+            customerEmail = request.CustomerEmail,
+            shippingAddress = request.ShippingAddress,
+            items = request.Items
         });
 
         var client = _httpClientFactory.CreateClient();
 
-        var eventResponse = await client.PostAsJsonAsync(
+        var response = await client.PostAsJsonAsync(
             "https://localhost:7221/api/Events/publish",
             new
             {
                 EventType = "InventoryReserved",
-                Payload = eventPayload
+                Payload = payload
             });
 
-        eventResponse.EnsureSuccessStatusCode();
+        response.EnsureSuccessStatusCode();
 
         return Ok(new
         {
-            message = "OrderCreated event processed successfully.",
+            message = "Inventory reserved.",
             orderId = request.OrderId,
             nextEvent = "InventoryReserved"
+        });
+    }
+
+    // PAYMENT AUTHORIZED EVENT
+    [HttpPost("/api/events/payment-authorized")]
+    public async Task<IActionResult> HandlePaymentAuthorized(
+        PaymentAuthorizedEvent request)
+    {
+        if (request.OrderId == Guid.Empty ||
+            request.PaymentId == Guid.Empty)
+            return BadRequest("Invalid payment authorization event.");
+
+        var reservations = await _context.InventoryReservations
+            .Where(x =>
+                x.OrderId == request.OrderId &&
+                x.Status == "Reserved")
+            .ToListAsync();
+
+        if (reservations.Any())
+        {
+            await using var transaction =
+                await _context.Database.BeginTransactionAsync();
+
+            foreach (var reservation in reservations)
+            {
+                var stock = await _context.ProductStocks
+                    .FirstAsync(x =>
+                        x.ProductId == reservation.ProductId);
+
+                stock.ReservedQuantity -= reservation.Quantity;
+                stock.UpdatedAt = DateTime.UtcNow;
+
+                reservation.Status = "Confirmed";
+            }
+
+            await _context.SaveChangesAsync();
+            await transaction.CommitAsync();
+        }
+        else
+        {
+            var confirmed = await _context.InventoryReservations
+                .AnyAsync(x =>
+                    x.OrderId == request.OrderId &&
+                    x.Status == "Confirmed");
+
+            if (!confirmed)
+                return NotFound("Reservation not found.");
+        }
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            orderId = request.OrderId,
+            paymentId = request.PaymentId,
+            customerName = request.CustomerName,
+            customerEmail = request.CustomerEmail,
+            shippingAddress = request.ShippingAddress
+        });
+
+        var client = _httpClientFactory.CreateClient();
+
+        var response = await client.PostAsJsonAsync(
+            "https://localhost:7221/api/Events/publish",
+            new
+            {
+                EventType = "InventoryConfirmed",
+                Payload = payload
+            });
+
+        response.EnsureSuccessStatusCode();
+
+        return Ok(new
+        {
+            message = "Inventory confirmed.",
+            nextEvent = "InventoryConfirmed"
+        });
+    }
+
+    // PAYMENT FAILED EVENT
+    [HttpPost("/api/events/payment-failed")]
+    public async Task<IActionResult> HandlePaymentFailed(
+        PaymentAuthorizedEvent request)
+    {
+        if (request.OrderId == Guid.Empty)
+            return BadRequest("Invalid order ID.");
+
+        var result = await ReleaseStock(request.OrderId);
+
+        if (result is NotFoundObjectResult)
+            return NotFound("Reservation not found.");
+
+        return Ok(new
+        {
+            message = "Inventory released after payment failure.",
+            orderId = request.OrderId
         });
     }
 }
@@ -299,11 +404,32 @@ public class ReserveStockItem
     public int Quantity { get; set; }
 }
 
-// EVENT DTO
+// EVENT DTOs
 
 public class OrderCreatedEvent
 {
     public Guid OrderId { get; set; }
 
+    public decimal Amount { get; set; }
+
+    public string CustomerName { get; set; } = string.Empty;
+
+    public string CustomerEmail { get; set; } = string.Empty;
+
+    public string ShippingAddress { get; set; } = string.Empty;
+
     public List<ReserveStockItem> Items { get; set; } = new();
+}
+
+public class PaymentAuthorizedEvent
+{
+    public Guid OrderId { get; set; }
+
+    public Guid PaymentId { get; set; }
+
+    public string CustomerName { get; set; } = string.Empty;
+
+    public string CustomerEmail { get; set; } = string.Empty;
+
+    public string ShippingAddress { get; set; } = string.Empty;
 }
