@@ -187,6 +187,13 @@ Databases:
 
 Entity Framework Core is used for database operations.
 
+### Database Documentation
+
+Database schema SQL files and ER diagrams are available in the `Database` directory.
+
+- `Database/Schemas/` – Contains SQL schema scripts for all six databases.
+- `Database/ER-Diagrams/` – Contains the complete ER diagram PDF, individual database ER diagrams, and database architecture diagram.
+
 ## Local Development Setup
 
 ### Prerequisites
