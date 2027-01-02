@@ -260,9 +260,10 @@ public class EventDispatcher : BackgroundService
             },
 
             "PaymentFailed" => new[]
-            {
-                ("InventoryService", "api/events/payment-failed")
-            },
+{
+    ("InventoryService", "api/events/payment-failed"),
+    ("OrderService", "api/events/payment-failed")
+},
 
             "InventoryConfirmed" => new[]
             {

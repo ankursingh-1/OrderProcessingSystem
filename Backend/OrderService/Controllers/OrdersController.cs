@@ -90,6 +90,7 @@ public class OrdersController : ControllerBase
                 customerEmail = order.CustomerEmail,
                 shippingAddress = order.ShippingAddress,
                 amount = order.TotalAmount,
+                simulatePaymentSuccess = request.SimulatePaymentSuccess,
                 items = order.Items.Select(item => new
                 {
                     productId = item.ProductId,
@@ -152,6 +153,86 @@ public class OrdersController : ControllerBase
             return NotFound("Order not found.");
 
         return Ok(order);
+    }
+
+    // HANDLE PAYMENT FAILED EVENT
+    [HttpPost("/api/events/payment-failed")]
+    public async Task<IActionResult> HandlePaymentFailed(
+    [FromBody] PaymentFailedEvent request,
+    CancellationToken cancellationToken)
+    {
+        if (request.OrderId == Guid.Empty)
+            return BadRequest("Invalid PaymentFailed event.");
+
+        await using var transaction =
+            await _context.Database.BeginTransactionAsync(
+                System.Data.IsolationLevel.Serializable,
+                cancellationToken);
+
+        var order = await _context.Orders
+            .AsNoTracking()
+            .FirstOrDefaultAsync(
+                x => x.Id == request.OrderId,
+                cancellationToken);
+
+        if (order == null)
+            return NotFound("Order not found.");
+
+        var alreadyProcessed = await _context.OrderHistories
+            .AnyAsync(
+                x => x.OrderId == request.OrderId &&
+                     x.Status == "PaymentFailed",
+                cancellationToken);
+
+        if (alreadyProcessed)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return Ok("Payment failure already processed.");
+        }
+
+        if (order.Status == OrderStatus.Confirmed ||
+            order.Status == OrderStatus.Shipped ||
+            order.Status == OrderStatus.Delivered ||
+            order.Status == OrderStatus.Cancelled)
+        {
+            return Conflict("Order cannot be marked as failed.");
+        }
+
+        var updated = await _context.Orders
+            .Where(x => x.Id == request.OrderId)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, OrderStatus.Failed)
+                .SetProperty(x => x.UpdatedAt, DateTime.UtcNow),
+                cancellationToken);
+
+        if (updated != 1)
+            return NotFound("Order not found.");
+
+        _context.OrderHistories.Add(new OrderHistory
+        {
+            Id = Guid.NewGuid(),
+            OrderId = request.OrderId,
+            Status = "PaymentFailed",
+            Message = "Payment failed. Order marked as failed.",
+            CreatedAt = DateTime.UtcNow
+        });
+
+        await _context.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+
+        return Ok(new
+        {
+            message = "Order marked as failed.",
+            orderId = request.OrderId,
+            status = OrderStatus.Failed.ToString()
+        });
+    }
+
+    public class PaymentFailedEvent
+    {
+        public Guid OrderId { get; set; }
+        public Guid PaymentId { get; set; }
+        public string Status { get; set; } = string.Empty;
     }
 
     // HANDLE SHIPMENT CREATED EVENT

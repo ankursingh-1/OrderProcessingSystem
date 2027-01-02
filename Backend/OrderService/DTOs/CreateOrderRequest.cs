@@ -8,6 +8,9 @@ public class CreateOrderRequest
 
     public string ShippingAddress { get; set; } = string.Empty;
 
+    // Default true: existing successful workflow remains unchanged.
+    public bool SimulatePaymentSuccess { get; set; } = true;
+
     public List<CreateOrderItemRequest> Items { get; set; } = new();
 }
 

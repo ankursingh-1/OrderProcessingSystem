@@ -270,6 +270,7 @@ public class InventoryController : ControllerBase
             customerName = request.CustomerName,
             customerEmail = request.CustomerEmail,
             shippingAddress = request.ShippingAddress,
+            simulateSuccess = request.SimulatePaymentSuccess,
             items = request.Items
         });
 
@@ -377,8 +378,10 @@ public class InventoryController : ControllerBase
 
         var result = await ReleaseStock(request.OrderId);
 
-        if (result is NotFoundObjectResult)
-            return NotFound("Reservation not found.");
+        if (result is not OkObjectResult)
+        {
+            return result;
+        }
 
         return Ok(new
         {
@@ -418,9 +421,10 @@ public class OrderCreatedEvent
 
     public string ShippingAddress { get; set; } = string.Empty;
 
+    public bool SimulatePaymentSuccess { get; set; } = true;
+
     public List<ReserveStockItem> Items { get; set; } = new();
 }
-
 public class PaymentAuthorizedEvent
 {
     public Guid OrderId { get; set; }
